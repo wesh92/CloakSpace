@@ -22,6 +22,7 @@ static struct {
 #define FIXTURE_HOOK(i) ((HWINEVENTHOOK)(UINT_PTR)((i)+1))
 static HWND actual_foreground, requested_focus;
 static bool refuse_hooks;
+static DWORD refused_event; /* Zero refuses every range. */
 
 static size_t event_slot(DWORD event) {
     for (size_t i=0;i<HOOK_COUNT;++i) if (event>=hooks[i].first && event<=hooks[i].last) return i;
@@ -33,7 +34,7 @@ static HWINEVENTHOOK WINAPI fixture_hook(DWORD first,DWORD last,HMODULE dll,WINE
     CHECK(i<HOOK_COUNT && first==hooks[i].first && last==hooks[i].last && !hooks[i].callback);
     CHECK(!dll && proc && !process && !thread && flags==WINEVENT_OUTOFCONTEXT);
     ++registrations;
-    if (refuse_hooks) return NULL;
+    if (refuse_hooks && (!refused_event || first==refused_event)) return NULL;
     hooks[i].callback=proc;return FIXTURE_HOOK(i);
 }
 static BOOL WINAPI fixture_unhook(HWINEVENTHOOK hook) {
@@ -121,13 +122,14 @@ static void restore_all(void) {
 static HWND border_windows[2];
 static COLORREF border_colors[2];
 static unsigned border_reads,border_writes;
-static bool unreadable_hidden_border;
+static bool unreadable_hidden_border,unsupported_border;
 static size_t border_index(HWND h,DWORD attr,DWORD size) {
     CHECK(h && attr==DWMWA_BORDER_COLOR && size==sizeof(COLORREF));
     CHECK(h==border_windows[0] || h==border_windows[1]);return h==border_windows[0]?0u:1u;
 }
 static HRESULT WINAPI fixture_border_get(HWND h,DWORD attr,PVOID out,DWORD size) {
     size_t i=border_index(h,attr,size);++border_reads;
+    if (unsupported_border) return E_INVALIDARG;
     if (unreadable_hidden_border && !IsWindowVisible(h)) return E_FAIL;
     *(COLORREF *)out=border_colors[i];return S_OK;
 }
@@ -186,6 +188,95 @@ static void test_border_routing(SpProfile *profile,HWND a,HWND b,HWND grandchild
     check_alpha(a,0);check_alpha(b,0);
     profile->appearance=(SpAppearance){0};registrations=unhooks=foreground_reads=0;
 }
+static void test_outline_hook_refusal(SpProfile *profile,HWND member) {
+    const COLORREF original=DWMWA_COLOR_DEFAULT;
+    border_windows[0]=member;border_colors[0]=original;unsupported_border=true;
+    unsigned writes=border_writes;
+    CHECK(sp_appearance_set(&profile->appearance,SP_APPEARANCE_ACTIVE_BORDER,L"B027F5"));
+    CHECK(sp_appearance_set(&profile->appearance,SP_APPEARANCE_MEMBER_OPACITY,L"0.85"));
+    refuse_hooks=true;refused_event=EVENT_OBJECT_LOCATIONCHANGE;
+    start_member_appearance(&app);
+    CHECK(registrations==HOOK_COUNT && hooks[0].callback && !hooks[event_slot(refused_event)].callback);
+    bind(1,member);actual_foreground=member;bind(0,NULL);
+    expect_refresh(member,1);
+    CHECK(!app.api.outline.window && border_writes==writes);
+    check_alpha(member,217);
+
+    unsupported_border=false;
+    bind(0,NULL);expect_refresh(NULL,0);
+    tray_toggle();expect_refresh(member,1);
+    CHECK(!app.api.outline.window && border_colors[0]==RGB(0xb0,0x27,0xf5) && border_writes==writes+1);
+    check_alpha(member,217);
+    restore_all();stop_member_appearance(&app);
+    CHECK(border_colors[0]==original && unhooks==HOOK_COUNT-1);
+    check_alpha(member,0);
+    refuse_hooks=false;refused_event=0;
+    profile->appearance=(SpAppearance){0};registrations=unhooks=foreground_reads=0;
+}
+static void test_outline_routing(SpProfile *profile,const WNDCLASSW *cls,HWND popup) {
+    HWND member=make_window(cls,WS_OVERLAPPEDWINDOW,NULL);
+    test_outline_hook_refusal(profile,member);
+    border_windows[0]=member;border_windows[1]=popup;unsupported_border=true;
+    unsigned writes=border_writes;
+    CHECK(sp_appearance_set(&profile->appearance,SP_APPEARANCE_ACTIVE_BORDER,L"B027F5"));
+    start_member_appearance(&app);
+    bind(1,member);bind(1,popup);actual_foreground=popup;bind(0,NULL);
+    expect_refresh(popup,1);CHECK(!app.api.outline.window); /* Frameless. */
+    /* The member and its overlapping owned dialog share the topmost band. */
+    const UINT order_flags=SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE;
+    CHECK(SetWindowPos(member,HWND_TOPMOST,0,0,0,0,order_flags));
+    HWND dialog=make_window(cls,WS_POPUP,member);
+    CHECK(SetWindowPos(dialog,HWND_TOPMOST,0,0,0,0,order_flags));
+    CHECK(GetWindow(member,GW_HWNDPREV)==dialog);
+    focus_is(dialog,member);
+    HWND outline=app.api.outline.window;
+    if (app.api.windows_11_or_later) {
+        CHECK(outline && IsWindowVisible(outline));
+        CHECK(GetWindow(member,GW_HWNDPREV)==outline && GetWindow(outline,GW_HWNDPREV)==dialog);
+        signal_event(EVENT_OBJECT_LOCATIONCHANGE,outline);signal_foreground(outline);
+        CHECK(!dispatch_foreground());
+        CHECK(SetWindowPos(member,NULL,145,110,320,190,SWP_NOACTIVATE|SWP_NOZORDER));
+        RECT frame,bounds;
+        CHECK(DwmGetWindowAttribute(member,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame))==S_OK);
+        /* Resize the HWND first, leaving its installed region at the old size. */
+        RECT extent={0,0,frame.right-frame.left,frame.bottom-frame.top},region_bounds;
+        HRGN region=CreateRectRgn(0,0,0,0);
+        CHECK(SetWindowPos(outline,NULL,0,0,extent.right,extent.bottom,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER));
+        CHECK(region && GetWindowRgn(outline,region)==COMPLEXREGION &&
+            GetRgnBox(region,&region_bounds)==COMPLEXREGION && !EqualRect(&extent,&region_bounds));
+        signal_event(EVENT_OBJECT_LOCATIONCHANGE,member);expect_refresh(member,1);
+        CHECK(app.api.outline.window==outline && GetWindowRect(outline,&bounds) && EqualRect(&frame,&bounds));
+        CHECK(GetWindowRgn(outline,region)==COMPLEXREGION &&
+            GetRgnBox(region,&region_bounds)==COMPLEXREGION && EqualRect(&extent,&region_bounds));
+        CHECK(DeleteObject(region));
+        CHECK(GetWindow(member,GW_HWNDPREV)==outline && GetWindow(outline,GW_HWNDPREV)==dialog);
+
+        /* Replay a nonactivating popup show with the outline now above it. */
+        actual_foreground=member;
+        ShowWindow(dialog,SW_HIDE);CHECK(!IsWindowVisible(dialog));
+        CHECK(SetWindowPos(member,HWND_TOPMOST,0,0,0,0,order_flags));
+        CHECK(SetWindowPos(dialog,HWND_TOPMOST,0,0,0,0,order_flags|SWP_SHOWWINDOW));
+        CHECK(SetWindowPos(outline,HWND_TOPMOST,0,0,0,0,order_flags));
+        CHECK(IsWindowVisible(dialog) && GetWindow(dialog,GW_OWNER)==member);
+        CHECK(GetWindow(member,GW_HWNDPREV)==dialog);
+        signal_event(EVENT_OBJECT_SHOW,outline);CHECK(!dispatch_foreground());
+        signal_event(EVENT_OBJECT_SHOW,dialog);signal_event(EVENT_OBJECT_SHOW,dialog);
+        expect_refresh(member,1);
+        CHECK(GetWindow(member,GW_HWNDPREV)==outline && GetWindow(outline,GW_HWNDPREV)==dialog);
+        CHECK(DestroyWindow(dialog));
+        focus_is(NULL,NULL);CHECK(!IsWindowVisible(outline));
+        focus_is(member,member);CHECK(IsWindowVisible(outline));
+        bind(0,NULL);CHECK(!IsWindowVisible(outline));expect_refresh(NULL,0);
+        bind(0,NULL);expect_refresh(member,1);CHECK(IsWindowVisible(outline));
+        restore_all();CHECK(!IsWindowVisible(outline));
+        bind(1,member);bind(0,NULL);expect_refresh(member,1);CHECK(IsWindowVisible(outline));
+    } else CHECK(!outline);
+    CHECK(DestroyWindow(member));signal_event(EVENT_OBJECT_DESTROY,member);
+    expect_refresh(NULL,1);CHECK(!IsWindowVisible(outline));
+    restore_all();stop_member_appearance(&app);
+    CHECK(border_writes==writes);
+    unsupported_border=false;profile->appearance=(SpAppearance){0};registrations=unhooks=foreground_reads=0;
+}
 int main(void) {
     sp_win32_dpi();
     WNDCLASSW host_class={.lpfnWndProc=host_proc,.hInstance=GetModuleHandleW(NULL),.lpszClassName=L"CloakSpace.Foreground.Host"};
@@ -207,6 +298,7 @@ int main(void) {
     HWND child=make_window(&window_class,WS_CHILD,a), grandchild=make_window(&window_class,WS_CHILD,child);
     HWND dialog_child=make_window(&window_class,WS_CHILD,nested), other=make_window(&window_class,WS_POPUP,NULL);
     test_border_routing(&profile,a,b,grandchild,dialog_child);
+    test_outline_routing(&profile,&window_class,b);
     unsigned reads_before=border_reads,writes_before=border_writes;
     track_member(a);track_member(b);
     SpWindow transient;
@@ -325,6 +417,7 @@ int main(void) {
     CHECK(IsWindowVisible(a) && IsWindowVisible(b) && !GetPropW(b,app.api.tag));
     check_alpha(a,0);check_keyed(b,key,166);
     CHECK(border_reads==reads_before && border_writes==writes_before); /* Omission never touches DWM border. */
+    CHECK(!IsWindowVisible(app.api.outline.window));
     sp_win32_dispose(&app.api);CloseHandle(app.cancel);
     CHECK(DestroyWindow(a) && !IsWindow(grandchild) && !IsWindow(dialog_child));
     CHECK(DestroyWindow(b));
