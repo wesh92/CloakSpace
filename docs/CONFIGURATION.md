@@ -217,7 +217,7 @@ tint-fade-ms 180
 
 While the workspace is active, the setting targets only the visible scratch member with foreground focus. Focus in a child control or an untracked owned dialog counts as focus on its member; the child or dialog is not itself styled. CloakSpace restores the member's previous override when it loses eligibility, unless the app has changed it in the meantime.
 
-This effect needs a Windows 11 DWM frame **and** a readable, writable border override. Windows 10 and windows where DWM cannot supply the prior override are left unchanged. A successful DWM setter alone is not enough: [Microsoft documents the border attribute for `DwmSetWindowAttribute`](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute), and some Windows 11 builds reject its readback. CloakSpace skips those windows rather than assuming the previous border was the system default. `--check-config` validates the value, not DWM support or rendering.
+On Windows 11, CloakSpace uses the [native DWM border](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) when it can read and write the override. If DWM rejects the initial read with `E_INVALIDARG` and the window has a native frame with usable bounds, CloakSpace draws its own one-pixel outline without changing the app's border. The outline follows the window without taking focus or intercepting clicks. It disappears on focus loss, hide, release or exit. CloakSpace skips the outline on Windows 10, for other read errors, or if it cannot register the events needed to keep the outline in sync. `--check-config` validates the value, not DWM support or rendering.
 
 ### Planned appearance settings (not supported yet)
 

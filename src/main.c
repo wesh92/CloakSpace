@@ -63,6 +63,7 @@ static void post_appearance_refresh(App *a) {
     if (!PostMessageW(a->window,SP_FOREGROUND_MESSAGE,0,0)) a->appearance_queued=false;
 }
 static void invalidate_member_appearance(App *a) {
+    if (!a->scratch.visible || !a->scratch.count) sp_win32_hide_outline(&a->api);
     if (!a->scratch.visible) a->focused_member=NULL;
     if (!member_appearance_enabled(a)) {a->focused_member=NULL;return;}
     if (a->appearance_queued) return;
@@ -73,10 +74,13 @@ static void invalidate_member_appearance(App *a) {
    filter visibility noise; observe focus, identity and visibility at dispatch. */
 static void CALLBACK member_event(HWINEVENTHOOK hook,DWORD event,HWND h,LONG object,LONG child,DWORD thread,DWORD when) {
     (void)thread;(void)when;
+    if (h && h==app.api.outline.window) return;
     if (!hook || object!=OBJID_WINDOW || child!=CHILDID_SELF || app.appearance_queued || !member_appearance_enabled(&app)) return;
     for (size_t i=0;i<SP_MEMBER_HOOK_COUNT;++i) {
         if (hook!=app.member_hooks[i] || event<member_events[i].first || event>member_events[i].last) continue;
-        if (event==EVENT_SYSTEM_FOREGROUND) {
+        /* A popup can slip between the outline and member without taking focus. */
+        if (event==EVENT_SYSTEM_FOREGROUND || (event==EVENT_OBJECT_SHOW && app.api.outline.owner.cookie &&
+            GetWindow((HWND)app.api.outline.owner.handle,GW_HWNDPREV)!=app.api.outline.window)) {
             if (app.scratch.visible) invalidate_member_appearance(&app);
         }
         else for (size_t j=0;h && j<app.scratch.count;++j) {
@@ -86,6 +90,7 @@ static void CALLBACK member_event(HWINEVENTHOOK hook,DWORD event,HWND h,LONG obj
     }
 }
 static void start_member_appearance(App *a) {
+    a->api.outline_suppressed=false;
     a->focused_alpha=sp_member_alpha(a->profile,true).value;
     a->inactive_alpha=sp_member_alpha(a->profile,false).value;
     a->active_border=sp_appearance_resolve(a->profile).active_border_rgb;
@@ -93,13 +98,17 @@ static void start_member_appearance(App *a) {
     for (size_t i=0;i<SP_MEMBER_HOOK_COUNT;++i) {
         if (member_events[i].first==EVENT_SYSTEM_FOREGROUND && !member_focus_matters(a)) continue;
         a->member_hooks[i]=SetWinEventHook(member_events[i].first,member_events[i].last,NULL,member_event,0,0,WINEVENT_OUTOFCONTEXT);
-        /* Registration failure must not disable workspace recovery. Explicit
-           refreshes still run after host commands that change the workspace. */
-        if (!a->member_hooks[i]) OutputDebugStringW(L"Cannot observe a scratch member appearance event range.\n");
+        if (!a->member_hooks[i]) {
+            /* A separate outline needs reliable invalidation. Keep native
+               appearance and explicit command refreshes on hook failure. */
+            a->api.outline_suppressed=true;
+            OutputDebugStringW(L"Cannot observe a scratch member appearance event range.\n");
+        }
     }
 }
 static void stop_member_appearance(App *a) {
     a->focused_alpha=0;a->inactive_alpha=0;a->active_border=(SpAppearanceValue){0};
+    sp_win32_hide_outline(&a->api);
     a->appearance_queued=false;a->focused_member=NULL;
     for (size_t i=0;i<SP_MEMBER_HOOK_COUNT;++i) {
         HWINEVENTHOOK hook=a->member_hooks[i];a->member_hooks[i]=NULL;

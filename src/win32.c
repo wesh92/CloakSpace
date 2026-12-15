@@ -1,5 +1,6 @@
 #include "win32.h"
 #include <dwmapi.h>
+#include <limits.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -43,6 +44,7 @@ static DWORD WINAPI observe_windows(void *ctx) {
     return 0;
 }
 void sp_win32_dispose(SpWin32 *a) {
+    if (a->outline.window) DestroyWindow(a->outline.window);
     if (a->observer_stop) SetEvent(a->observer_stop);
     if (a->observer_thread) { WaitForSingleObject(a->observer_thread,INFINITE);CloseHandle(a->observer_thread);a->observer_thread=NULL; }
     if (a->observer_ready) {CloseHandle(a->observer_ready);a->observer_ready=NULL;}
@@ -85,6 +87,12 @@ void sp_win32_dpi(void) {
 }
 bool sp_win32_init(SpWin32 *a, bool allow_own) {
     ZeroMemory(a,sizeof(*a)); a->own_pid=GetCurrentProcessId(); a->allow_own=allow_own;
+    /* GetVersionEx can report a compatibility version without a manifest. */
+    typedef LONG (WINAPI *VersionFn)(OSVERSIONINFOW *);
+    VersionFn version=(VersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion");
+    OSVERSIONINFOW os={.dwOSVersionInfoSize=sizeof(os)};
+    a->windows_11_or_later=version && version(&os)==0 &&
+        (os.dwMajorVersion>10 || (os.dwMajorVersion==10 && os.dwBuildNumber>=22000));
     a->get_border_attribute=DwmGetWindowAttribute;
     a->set_border_attribute=DwmSetWindowAttribute;
     swprintf(a->tag,96,L"CloakSpace.Member.%lu.%llu",(unsigned long)a->own_pid,
@@ -310,12 +318,82 @@ void sp_win32_apply_member_opacity(SpWin32 *a, const SpState *s, HWND focused, u
 void sp_win32_restore_exposed_member_opacity(SpWin32 *a, const SpState *s) {
     update_visible_opacity(a,s,NULL,0,0,false);
 }
-static bool read_border(SpWin32 *a, HWND h, COLORREF *color) {
+void sp_win32_hide_outline(SpWin32 *a) {
+    if (!a->outline.owner.cookie) return;
+    a->outline.owner=(SpWindow){0};
+    ShowWindow(a->outline.window,SW_HIDE);
+}
+static LRESULT CALLBACK outline_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    SpWin32Outline *o=(SpWin32Outline *)GetWindowLongPtrW(h,GWLP_USERDATA);
+    if (msg==WM_NCCREATE) {
+        o=((CREATESTRUCTW *)lp)->lpCreateParams;
+        SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)o);
+    }
+    if (o) switch (msg) {
+    case WM_NCHITTEST: return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: {
+        HDC dc=(HDC)wp; RECT r;
+        SetDCBrushColor(dc,o->color);
+        return GetClientRect(h,&r) && FillRect(dc,&r,GetStockObject(DC_BRUSH));
+    }
+    case WM_NCDESTROY:
+        *o=(SpWin32Outline){0};
+        break;
+    }
+    return DefWindowProcW(h,msg,wp,lp);
+}
+static bool create_outline(SpWin32Outline *o) {
+    WNDCLASSW cls={.lpfnWndProc=outline_proc,.hInstance=GetModuleHandleW(NULL),.lpszClassName=L"CloakSpace.Border"};
+    if (!RegisterClassW(&cls) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS) return false;
+    /* Layered + transparent passes mouse events through even across threads.
+       Keep our input queue independent of the foreign window. */
+    o->window=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
+        cls.lpszClassName,L"",WS_POPUP,0,0,0,0,NULL,NULL,cls.hInstance,o);
+    if (!o->window) return false;
+    if (SetLayeredWindowAttributes(o->window,0,255,LWA_ALPHA)) return true;
+    DestroyWindow(o->window);return false;
+}
+static bool outline_region(HWND h, int width, int height) {
+    HRGN ring=CreateRectRgn(0,0,width,height),inner=CreateRectRgn(1,1,width-1,height-1);
+    bool ok=ring && inner && CombineRgn(ring,ring,inner,RGN_DIFF)!=ERROR && SetWindowRgn(h,ring,TRUE);
+    if (inner) DeleteObject(inner);
+    if (ring && !ok) DeleteObject(ring); /* Windows takes ownership on success. */
+    return ok;
+}
+static bool show_outline(SpWin32 *a, SpWindow w, COLORREF color) {
+    HWND h=(HWND)w.handle;
+    DWORD style=(DWORD)GetWindowLongPtrW(h,GWL_STYLE);
+    BOOL native=FALSE; RECT frame={0};
+    if (!a->windows_11_or_later || ((style&WS_CAPTION)!=WS_CAPTION && !(style&WS_THICKFRAME)) ||
+        DwmGetWindowAttribute(h,DWMWA_NCRENDERING_ENABLED,&native,sizeof(native))!=S_OK || !native ||
+        DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame))!=S_OK || IsRectEmpty(&frame)) return false;
+    int64_t width=(int64_t)frame.right-frame.left,height=(int64_t)frame.bottom-frame.top;
+    if (width<=2 || height<=2 || width>INT_MAX || height>INT_MAX) return false;
+    SpWin32Outline *o=&a->outline;
+    if (!o->window && !create_outline(o)) return false;
+    if (o->region_width!=width || o->region_height!=height) {
+        if (!outline_region(o->window,(int)width,(int)height)) return false;
+        o->region_width=(int)width;o->region_height=(int)height;
+    }
+    if (!sp_win32_member_visible(a,w)) return false;
+    o->color=color;o->owner=w;
+    /* Stay directly above the member without covering its owned popups. */
+    HWND above=GetWindow(h,GW_HWNDPREV);
+    UINT flags=SWP_NOACTIVATE|SWP_SHOWWINDOW;
+    if (above==o->window) flags|=SWP_NOZORDER;
+    /* WS_EX_TRANSPARENT can defer WM_PAINT behind other invalid windows.
+       Paint the hollow region synchronously, without pumping the host queue. */
+    return SetWindowPos(o->window,above?above:HWND_TOPMOST,frame.left,frame.top,(int)width,(int)height,flags) &&
+        RedrawWindow(o->window,NULL,NULL,RDW_INVALIDATE|RDW_ERASE|RDW_ERASENOW);
+}
+static HRESULT read_border(SpWin32 *a, HWND h, COLORREF *color) {
     /* DWM can expose a setter without a getter. Never infer DEFAULT from a
        failed read, a missing value or the color currently drawn on screen. */
     *color=0x01000000u;
-    return a->get_border_attribute(h,DWMWA_BORDER_COLOR,color,sizeof(*color))==S_OK &&
-        (*color<=0xffffffu || *color==DWMWA_COLOR_DEFAULT || *color==DWMWA_COLOR_NONE);
+    HRESULT hr=a->get_border_attribute(h,DWMWA_BORDER_COLOR,color,sizeof(*color));
+    if (hr!=S_OK) return hr;
+    return *color<=0xffffffu || *color==DWMWA_COLOR_DEFAULT || *color==DWMWA_COLOR_NONE ? S_OK : E_FAIL;
 }
 static bool write_border(SpWin32 *a, SpWindow w, COLORREF color) {
     return alive(a,w) && a->set_border_attribute((HWND)w.handle,DWMWA_BORDER_COLOR,&color,sizeof(color))==S_OK;
@@ -333,27 +411,30 @@ static bool restore_border(SpWin32 *a, SpWin32Appearance *m) {
     if (!border_pending(b)) return true;
     SpWindow w=m->member; HWND h=(HWND)w.handle;
     COLORREF now;
-    if (!alive(a,w) || !read_border(a,h,&now)) return false;
+    if (!alive(a,w) || read_border(a,h,&now)!=S_OK) return false;
     observe_border(b,now);
     if (!border_pending(b)) return true;
     if (!write_border(a,w,b->original)) return false;
     b->state=SP_BORDER_VERIFY_RESTORE;
     /* If DWM did not confirm removal, don't drop a live claim while our
        value can still be there. A different app value must be left alone. */
-    if (!alive(a,w) || !read_border(a,h,&now)) return false;
+    if (!alive(a,w) || read_border(a,h,&now)!=S_OK) return false;
     observe_border(b,now);
     return !border_pending(b);
 }
-static void apply_border(SpWin32 *a, const SpState *s, SpWindow w, COLORREF color) {
+/* True only if this refresh needs the separate outline. Never substitute it
+   for an owned native value or an unconfirmed restore. */
+static bool apply_border(SpWin32 *a, const SpState *s, SpWindow w, COLORREF color) {
     SpWin32Appearance *m=find_appearance(a,w);
-    if (m && (m->busy || m->border.state==SP_BORDER_SUPERSEDED)) return;
-    if (!s->visible || !sp_win32_member_visible(a,w)) return;
+    if (m && (m->busy || m->border.state==SP_BORDER_SUPERSEDED)) return false;
+    if (!s->visible || !sp_win32_member_visible(a,w)) return false;
     if (!m) m=reserve_appearance(a,w);
-    if (!m) return;
+    if (!m) return false;
     m->busy=true;
     SpWin32Border *b=&m->border;
     COLORREF now;
-    if (read_border(a,(HWND)w.handle,&now)) {
+    HRESULT hr=read_border(a,(HWND)w.handle,&now);
+    if (hr==S_OK) {
         observe_border(b,now);
         if (b->state!=SP_BORDER_SUPERSEDED && now!=color && sp_win32_member_visible(a,w) && s->visible && write_border(a,w,color)) {
             if (b->state==SP_BORDER_UNSET) b->original=now;
@@ -361,7 +442,9 @@ static void apply_border(SpWin32 *a, const SpState *s, SpWindow w, COLORREF colo
             b->state=SP_BORDER_APPLIED;
         }
     }
+    bool fallback=hr==E_INVALIDARG && b->state==SP_BORDER_UNSET && s->visible && sp_win32_member_visible(a,w);
     finish_appearance(m,false);
+    return fallback;
 }
 void sp_win32_apply_member_border(SpWin32 *a, const SpState *s, HWND focused, unsigned rgb) {
     if (s->ctx!=a || rgb>0xffffffu) return;
@@ -380,10 +463,12 @@ void sp_win32_apply_member_border(SpWin32 *a, const SpState *s, HWND focused, un
     for (size_t i=0;focused && s->visible && i<s->count;++i) {
         SpWindow w=s->windows[i];
         if ((HWND)w.handle==focused) {
-            apply_border(a,s,w,RGB(rgb>>16,rgb>>8,rgb));
+            COLORREF color=RGB(rgb>>16,rgb>>8,rgb);
+            if (apply_border(a,s,w,color) && !a->outline_suppressed && show_outline(a,w,color)) return;
             break;
         }
     }
+    sp_win32_hide_outline(a);
 }
 static bool topmost(HWND h) { return (GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOPMOST)!=0; }
 static bool wait_state(SpWin32 *a, SpWindow w, bool shown, bool top, bool normal, const SpRect *expected) {
@@ -403,6 +488,7 @@ static bool wait_state(SpWin32 *a, SpWindow w, bool shown, bool top, bool normal
 }
 static bool hide(void *ctx, SpWindow w) {
     SpWin32 *a=ctx; HWND h=(HWND)w.handle;
+    if (a->outline.owner.cookie==w.cookie) sp_win32_hide_outline(a);
     if (!alive(a,w)) return false;
     if ((uintptr_t)GetPropW(h,a->pending_tag)==w.cookie && IsWindowVisible(h)) {
         wcscpy(a->error,L"A previous hide is still pending; wait for the target to respond, then restore again.");
@@ -439,6 +525,7 @@ static bool tile(void *ctx, SpWindow w, SpRect r) {
 }
 static bool release(void *ctx, SpWindow w) {
     SpWin32 *a=ctx; HWND h=(HWND)w.handle;
+    if (a->outline.owner.cookie==w.cookie) sp_win32_hide_outline(a);
     if (!alive(a,w)) return false;
     /* Do not forget a queued hide just because the old state is still visible. */
     if ((uintptr_t)GetPropW(h,a->pending_tag)==w.cookie && IsWindowVisible(h)) {

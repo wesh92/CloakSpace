@@ -34,6 +34,12 @@ typedef struct {
     bool busy;
 } SpWin32Appearance;
 typedef struct {
+    HWND window;
+    SpWindow owner; /* Highlighted claim, never a cross-process HWND owner. */
+    COLORREF color;
+    int region_width,region_height; /* Last successfully installed region. */
+} SpWin32Outline;
+typedef struct {
     DWORD own_pid, integrity;
     bool allow_own; /* Test harness only. The application never claims its own host. */
     uintptr_t next_cookie;
@@ -41,6 +47,9 @@ typedef struct {
     HANDLE observer_thread,observer_ready,observer_stop;
     DWORD observer_error;
     SpWin32Appearance appearance[SP_CAPACITY];
+    SpWin32Outline outline;
+    bool windows_11_or_later;
+    bool outline_suppressed; /* Host could not register all appearance hooks. */
     /* Native DWM boundary; tests can inject attribute-specific failures. */
     HRESULT (WINAPI *get_border_attribute)(HWND,DWORD,PVOID,DWORD);
     HRESULT (WINAPI *set_border_attribute)(HWND,DWORD,LPCVOID,DWORD);
@@ -67,6 +76,8 @@ void sp_win32_restore_exposed_member_opacity(SpWin32 *api, const SpState *state)
    member from the current foreground sample, or NULL to restore our border.
    An inactive workspace has no border target, even if a member is exposed. */
 void sp_win32_apply_member_border(SpWin32 *api, const SpState *state, HWND focused_member, unsigned rgb);
+/* Also clear the visual when pruning the last member skips a refresh. */
+void sp_win32_hide_outline(SpWin32 *api);
 bool sp_win32_workarea(SpWin32 *api, SpRect *out);
 /* Read work area and scratch orientation from the same pointer-selected monitor.
    Full monitor bounds (not taskbars/work-area fractions) determine portrait. */

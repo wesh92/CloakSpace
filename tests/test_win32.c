@@ -218,6 +218,42 @@ static HWND make_border_window(const WNDCLASSW *cls,DWORD exstyle) {
         WS_OVERLAPPEDWINDOW|WS_VISIBLE,100,100,240,180,NULL,NULL,cls->hInstance,NULL);
     CHECK(h);return h;
 }
+static bool windows_11_or_later(void) {
+    /* The test executable has no compatibility manifest. */
+    typedef LONG (WINAPI *VersionFn)(OSVERSIONINFOW *);
+    VersionFn version=(VersionFn)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"RtlGetVersion");
+    OSVERSIONINFOW os={.dwOSVersionInfoSize=sizeof(os)};
+    CHECK(version && version(&os)==0);
+    return os.dwMajorVersion>10 || (os.dwMajorVersion==10 && os.dwBuildNumber>=22000);
+}
+typedef struct { HWND member,outline; RECT frame; } BorderOutline;
+static BOOL CALLBACK find_outline(HWND h,LPARAM data) {
+    BorderOutline *b=(BorderOutline *)data;
+    RECT bounds;
+    if (h!=b->member && IsWindowVisible(h) && GetWindowRect(h,&bounds) && EqualRect(&bounds,&b->frame)) {
+        b->outline=h;return FALSE;
+    }
+    return TRUE;
+}
+static void check_border_outline(HWND member,COLORREF expected) {
+    BorderOutline b={.member=member};
+    CHECK(DwmFlush()==S_OK);
+    CHECK(DwmGetWindowAttribute(member,DWMWA_EXTENDED_FRAME_BOUNDS,&b.frame,sizeof(b.frame))==S_OK && !IsRectEmpty(&b.frame));
+    /* Observe a separate visible host-thread window, not private adapter state. */
+    EnumThreadWindows(GetCurrentThreadId(),find_outline,(LPARAM)&b);
+    CHECK(b.outline && "missing B027F5 outline after initial E_INVALIDARG");
+    LONG_PTR required=WS_EX_NOACTIVATE|WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW;
+    CHECK((GetWindowLongPtrW(b.outline,GWL_EXSTYLE)&required)==required && !GetWindow(b.outline,GW_OWNER));
+    UpdateWindow(b.outline);CHECK(DwmFlush()==S_OK);
+    LONG x=(b.frame.left+b.frame.right)/2,y=(b.frame.top+b.frame.bottom)/2;
+    POINT edges[]={{x,b.frame.top},{x,b.frame.bottom-1},{b.frame.left,y},{b.frame.right-1,y}};
+    HDC screen=GetDC(NULL);CHECK(screen);
+    for (size_t i=0;i<sizeof(edges)/sizeof(*edges);++i) {
+        CHECK(WindowFromPoint(edges[i])==member);
+        CHECK(GetPixel(screen,edges[i].x,edges[i].y)==expected);
+    }
+    CHECK(ReleaseDC(NULL,screen));
+}
 static void test_member_border(SpWin32 *api,SpWindowOps ops,const WNDCLASSW *cls,SpRect area) {
     ops.focus=no_focus;
     const unsigned rgb=0x1a2bcdu;
@@ -247,6 +283,9 @@ static void test_member_border(SpWin32 *api,SpWindowOps ops,const WNDCLASSW *cls
     two->fail_read_after_set=true;
     sp_win32_apply_member_border(api,&s,NULL,rgb);
     CHECK(two->color==DWMWA_COLOR_DEFAULT && two->get_error==E_FAIL);
+    two->get_error=E_INVALIDARG; /* A failed verification is not a first read. */
+    sp_win32_apply_member_border(api,&s,b,rgb);
+    CHECK(!api->outline.window && two->color==DWMWA_COLOR_DEFAULT);
     two->get_error=0;two->fail_read_after_set=false;
     sp_win32_apply_member_border(api,&s,b,rgb);CHECK(two->color==accent); /* Refocus confirms the earlier restore. */
 
@@ -287,14 +326,18 @@ static void test_member_border(SpWin32 *api,SpWindowOps ops,const WNDCLASSW *cls
 
     /* Unreadable/unsupported before the first mutation must not leave debt.
        Do not accept even S_OK without a trustworthy value. */
-    for (unsigned fault=0;fault<3;++fault) {
+    for (unsigned fault=0;fault<4;++fault) {
         CHECK(sp_toggle_member(&s,(uintptr_t)a,area).status==SP_OK && sp_toggle(&s,area).status==SP_OK);
         one->get_error=fault==0?E_INVALIDARG:0;one->unchanged_get=fault==1;one->set_error=fault==2?E_NOTIMPL:0;
+        if (fault==3) one->get_error=E_ACCESSDENIED;
         writes=one->writes;unsigned reads=one->reads;
-        sp_win32_apply_member_border(api,&s,a,rgb);
+        sp_win32_apply_member_border(api,&s,a,fault==0?0xB027F5u:rgb);
         CHECK(one->color==new_color && one->reads==reads+1 && one->writes==writes+(fault==2));
+        if (fault==0 && windows_11_or_later()) check_border_outline(a,RGB(0xB0,0x27,0xF5));
+        else CHECK(!IsWindowVisible(api->outline.window));
         one->get_error=E_INVALIDARG; /* Even an unreadable release must succeed: nothing was changed. */
         CHECK(sp_toggle_member(&s,(uintptr_t)a,area).status==SP_OK && !s.count && !GetPropW(a,api->tag));
+        CHECK(!IsWindowVisible(api->outline.window) && !api->outline.owner.cookie);
         CHECK(one->reads==reads+1 && one->writes==writes+(fault==2));
         CHECK(sp_toggle(&s,area).status==SP_OK && !s.visible);
     }
@@ -307,6 +350,17 @@ static void test_member_border(SpWin32 *api,SpWindowOps ops,const WNDCLASSW *cls
     ++s.windows[0].process_id;sp_win32_apply_member_border(api,&s,a,rgb);s.windows[0]=identity;
     ++s.windows[0].thread_id;sp_win32_apply_member_border(api,&s,a,rgb);s.windows[0]=identity;
     CHECK(one->reads==reads && one->writes==writes);
+    /* Force the Windows 10 gate, then invalidate a claim during the read. */
+    one->get_error=E_INVALIDARG;
+    api->windows_11_or_later=false;
+    sp_win32_apply_member_border(api,&s,a,rgb);
+    CHECK(one->reads==reads+1 && one->writes==writes && !IsWindowVisible(api->outline.window));
+    api->windows_11_or_later=windows_11_or_later();
+    one->replace_cookie_on_read=identity.cookie+1;
+    sp_win32_apply_member_border(api,&s,a,rgb);
+    CHECK(one->reads==reads+2 && one->writes==writes && !IsWindowVisible(api->outline.window));
+    CHECK(SetPropW(a,api->tag,(HANDLE)identity.cookie));
+    one->get_error=0;reads=one->reads;
     one->replace_cookie_on_read=identity.cookie+1;
     sp_win32_apply_member_border(api,&s,a,rgb);
     CHECK(one->reads==reads+1 && one->writes==writes && one->color==new_color);
@@ -321,6 +375,11 @@ static void test_member_border(SpWin32 *api,SpWindowOps ops,const WNDCLASSW *cls
     one->color=DWMWA_COLOR_NONE;
     CHECK(sp_toggle_member(&s,(uintptr_t)a,area).status==SP_OK && sp_toggle(&s,area).status==SP_OK);
     sp_win32_apply_member_border(api,&s,a,rgb);CHECK(one->color==accent);
+    one->get_error=E_INVALIDARG;
+    sp_win32_apply_member_border(api,&s,a,rgb);
+    CHECK(!IsWindowVisible(api->outline.window) && one->color==accent);
+    CHECK(sp_release_all(&s).status==SP_WINDOW_ERROR && s.count==1 && one->color==accent);
+    one->get_error=0;
     CHECK(sp_release_all(&s).status==SP_OK && one->color==DWMWA_COLOR_NONE);
 
     api->get_border_attribute=DwmGetWindowAttribute;api->set_border_attribute=DwmSetWindowAttribute;
@@ -418,7 +477,10 @@ int main(void) {
     CHECK(sp_release_all(&s).status==SP_OK); CHECK(IsWindowVisible(a) && s.count==0);
     CHECK(DestroyWindow(a)); test_member_opacity(&api,ops,&cls,area);
     test_member_border(&api,ops,&cls,area);test_native_border(&api,ops,&cls,area);
+    HWND outline=api.outline.window;
+    CHECK(!IsWindowVisible(outline));
     sp_win32_dispose(&api); sp_win32_dispose(&reject);
+    CHECK(!IsWindow(outline));
     CHECK(UnregisterClassW(cls.lpszClassName,cls.hInstance));
     printf("win32: %u checks passed (only disposable test-owned windows)\n",checks); return 0;
 }
